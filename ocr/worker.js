@@ -235,11 +235,14 @@ async function readImage(m, img, mayTurn) {
     let { text, conf } = await read(m, img, b, flip);
     const [u, v] = at(b);
     // A long row of stars can swallow the first card digit: read just the end of the line again.
-    const card = /[*xX]{4,}\s?(\d{3})$/.exec(text);
-    if (card) {
+    const card = /[*xX]{4,}\s?(\d{3,4})$/.exec(text);
+    if (card && (card[1].length === 3 || conf < 0.85)) {
       const w = b.w * Math.min(1, 7 / text.length), side = (turn * (b.w - w)) / 2;
-      const end = /(\d{4})$/.exec((await read(m, img, { ...b, w, cx: b.cx + side * Math.cos(b.a), cy: b.cy + side * Math.sin(b.a) }, flip)).text);
-      if (end?.[1].endsWith(card[1])) text = text.slice(0, -3) + end[1];
+      const again = await read(m, img, { ...b, w, cx: b.cx + side * Math.cos(b.a), cy: b.cy + side * Math.sin(b.a) }, flip), end = /(\d{4})$/.exec(again.text);
+      if (end?.[1].endsWith(card[1])) {
+        text = text.slice(0, -card[1].length) + end[1];
+        conf = Math.max(conf, again.conf); // the stars drag the score down; what matters is that the digits read the same twice
+      }
     }
     if (text && conf > 0.5) out.push({ text, conf, x: turn * u - b.w / 2, y: turn * (v - Math.tan(tilt(v)) * (u - middle)), w: b.w, h: b.h });
   }
