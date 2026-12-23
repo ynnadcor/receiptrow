@@ -1,0 +1,203 @@
+
+/**
+ * ReceiptRow backend. Runs in your own Google account and makes a Google Sheet named Receipts.
+ * The phone reads receipts by itself and only sends the finished row here.
+ */
+const STORES_TAB = 'Stores';
+
+// Same store always gets the same description. Editable in the Stores tab.
+const STARTER_STORES = [
+  ['Home Depot', 'Tools/Hardware'],
+  ["Lowe's", 'Tools/Hardware'],
+  ['Ace Hardware', 'Tools/Hardware'],
+  ['Harbor Freight', 'Tools/Hardware'],
+  ['Floor and Decor', 'Home repairs'],
+  ['AutoZone', 'Auto repair'],
+  ["O'Reilly Auto Parts", 'Auto repair'],
+];
+
+// ---------- Web endpoint ----------
+
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse(e.postData.contents);
+    const key = prop_('APP_KEY');
+    if (req.action !== 'claim' && (!key || req.key !== key)) throw userError_('This phone is not connected. Paste the phone code again.');
+    if (req.action === 'claim') out = claim_();
+    else if (req.action === 'save') out = save_(req.row, req.force === true);
+    else if (req.action === 'recent') out = recent_();
+    else throw userError_('Update the app: it asked for something this sheet does not support.');
+    out.ok = true;
+  } catch (err) {
+    console.error(err);
+    out = { ok: false, error: err.forUser ? err.message : 'The Google Sheet had a problem: ' + err.message };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function save_(row, force) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(row.date || '');
+  const vendor = String(row.vendor || '').trim();
+  const description = String(row.description || '').trim();
+  const source = String(row.source || '').trim();
+  if (!m || !vendor || !description || !source || typeof row.amount !== 'number' || !isFinite(row.amount)) {
+    throw userError_('Fill in every line before saving.');
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const tz = book_().getSpreadsheetTimeZone();
+    const sheet = yearTab_(Number(m[1]));
+    const rows = readRows_(sheet, tz);
+    const twin = rows.some(function (r) {
+      return r.date === row.date && r.amount === row.amount && norm_(r.vendor) === norm_(vendor);
+    });
+    if (twin && !force) return { duplicate: true };
+
+    const at = rows.length ? rows[rows.length - 1].line + 1 : 2;
+    if (at > sheet.getMaxRows()) sheet.insertRowAfter(sheet.getMaxRows());
+    const range = sheet.getRange(at, 1, 1, 5);
+    range.setNumberFormats([['d-mmm-yy', '@', '@', '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)', '@']]);
+    range.setValues([[Utilities.parseDate(row.date, tz, 'yyyy-MM-dd'), vendor, description, row.amount, source]]);
+    range.setBorder(true, true, true, true, true, true);
+    rememberStore_(vendor, description);
+    SpreadsheetApp.flush();
+    return { duplicate: false };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function recent_() {
+  const tz = book_().getSpreadsheetTimeZone();
+  const month = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
+  const tabs = yearTabs_();
+  if (!tabs.length) throw userError_('The sheet needs a tab named with a year, like 2026.');
+  const rows = readRows_(tabs[tabs.length - 1].sheet, tz);
+  return {
+    sheetUrl: book_().getUrl(),
+    monthTotal: rows.reduce(function (sum, r) { return r.date.slice(0, 7) === month ? sum + r.amount : sum; }, 0),
+    rows: rows.slice(-30).reverse(),
+    stores: readStores_(),
+  };
+}
+
+// ---------- Sheet helpers ----------
+
+let openBook = null;
+/** The sheet this script is attached to, or else the one it made. */
+function book_() {
+  if (!openBook) openBook = SpreadsheetApp.getActiveSpreadsheet() || (prop_('BOOK_ID') ? SpreadsheetApp.openById(prop_('BOOK_ID')) : null);
+  return openBook;
+}
+function prop_(name) { return PropertiesService.getScriptProperties().getProperty(name); }
+function norm_(s) { return String(s || '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]/g, '').replace(/^the/, ''); }
+function userError_(message) { const e = new Error(message); e.forUser = true; return e; }
+
+function yearTabs_() {
+  return book_().getSheets()
+    .filter(function (s) { return /^\d{4}$/.test(s.getName()); })
+    .map(function (s) { return { year: Number(s.getName()), sheet: s }; })
+    .sort(function (a, b) { return a.year - b.year; });
+}
+
+/** A new year gets a fresh copy of the newest tab. Older receipts go in the oldest tab. */
+function yearTab_(year) {
+  const tabs = yearTabs_();
+  if (!tabs.length) throw userError_('The sheet needs a tab named with a year, like 2026.');
+  const exact = tabs.filter(function (t) { return t.year === year; })[0];
+  if (exact) return exact.sheet;
+  if (year < tabs[0].year) return tabs[0].sheet;
+  const thisYear = Number(Utilities.formatDate(new Date(), book_().getSpreadsheetTimeZone(), 'yyyy'));
+  if (year > thisYear) throw userError_('That date is in the future. Check the year.');
+  const made = tabs[tabs.length - 1].sheet.copyTo(book_()).setName(String(year));
+  made.getRange(2, 1, made.getMaxRows() - 1, 5).clearContent();
+  return made;
+}
+
+/** Only columns A-E count, so notes elsewhere on the tab never shift where rows go. */
+function readRows_(sheet, tz) {
+  const last = sheet.getLastRow();
+  if (last < 2) return [];
+  return sheet.getRange(2, 1, last - 1, 5).getValues()
+    .map(function (v, i) {
+      return {
+        line: i + 2,
+        date: v[0] instanceof Date ? Utilities.formatDate(v[0], tz, 'yyyy-MM-dd') : String(v[0]),
+        vendor: String(v[1]), description: String(v[2]), amount: Number(v[3]) || 0, source: String(v[4]),
+        blank: v.join('') === '',
+      };
+    })
+    .filter(function (r) { return !r.blank; });
+}
+
+function storesTab_() {
+  let tab = book_().getSheetByName(STORES_TAB);
+  if (!tab) {
+    tab = book_().insertSheet(STORES_TAB, book_().getSheets().length);
+    const rows = [['Vendor', 'Description']].concat(STARTER_STORES);
+    tab.getRange(1, 1, rows.length, 2).setValues(rows);
+    tab.setFrozenRows(1);
+    tab.setColumnWidths(1, 2, 200);
+  }
+  return tab;
+}
+
+function readStores_() {
+  const tab = storesTab_();
+  const last = tab.getLastRow();
+  if (last < 2) return [];
+  return tab.getRange(2, 1, last - 1, 2).getValues()
+    .filter(function (r) { return r[0] && r[1]; })
+    .map(function (r) { return { vendor: String(r[0]), description: String(r[1]) }; });
+}
+
+/** Whatever was saved last for a store is what it gets next time. */
+function rememberStore_(vendor, description) {
+  const tab = storesTab_();
+  const last = tab.getLastRow();
+  const names = last < 2 ? [] : tab.getRange(2, 1, last - 1, 1).getValues();
+  let at = last + 1;
+  names.forEach(function (n, i) { if (norm_(n[0]) === norm_(vendor)) at = i + 2; });
+  tab.getRange(at, 1, 1, 2).setNumberFormat('@').setValues([[vendor, description]]);
+}
+
+// ---------- Setup ----------
+
+/**
+ * The first phone sends only the web address and gets back the private key, and the Google Sheet is made.
+ * This stays open for an hour so setup can be repeated, then new phones need the full code from a connected phone.
+ */
+function claim_() {
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const first = Number(prop_('CLAIMED_AT'));
+    if (first && Date.now() - first > 60 * 60 * 1000) {
+      throw userError_('A phone is already connected. On that phone, open Settings > Copy code for another phone.');
+    }
+    if (!book_()) makeBook_();
+    if (!prop_('APP_KEY')) props.setProperty('APP_KEY', Utilities.getUuid().replace(/-/g, ''));
+    if (!first) props.setProperty('CLAIMED_AT', String(Date.now()));
+    return { key: prop_('APP_KEY') };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function makeBook_() {
+  const book = SpreadsheetApp.create('Receipts');
+  const tab = book.getSheets()[0].setName(Utilities.formatDate(new Date(), book.getSpreadsheetTimeZone(), 'yyyy'));
+  tab.getRange(1, 1, 1, 5).setValues([['Date', 'Vendor', 'Description', 'Amount', 'Source/Card No']])
+    .setFontWeight('bold').setBorder(true, true, true, true, true, true);
+  tab.setFrozenRows(1);
+  tab.setColumnWidths(1, 5, 150);
+  PropertiesService.getScriptProperties().setProperty('BOOK_ID', book.getId());
+}
+
+/** Lost every connected phone? Pick this function in the editor and press Run, then connect again within an hour. */
+function letNewPhoneConnect() {
+  PropertiesService.getScriptProperties().deleteProperty('CLAIMED_AT');
+}
