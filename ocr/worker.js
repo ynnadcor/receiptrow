@@ -138,9 +138,64 @@ async function readPage(blob) {
   }
 }
 
+/** Page direction, from the long lines nearest the middle of the photo. Short blobs have no reliable angle of their own. */
+function direction(boxes, img) {
+  const long = boxes.filter((b) => b.w > 3 * b.h);
+  const lines = (long.length ? long : boxes).map((b) => ({ b, weight: b.w / (0.3 + Math.hypot(b.cx / img.width - 0.5, b.cy / img.height - 0.5)) })).sort((a, b) => b.weight - a.weight);
+  const ref = lines[0].b.a;
+  const near = (a) => { while (a - ref > Math.PI / 2) a -= Math.PI; while (a - ref < -Math.PI / 2) a += Math.PI; return a; };
+  const all = lines.map((l) => ({ a: near(l.b.a), weight: l.weight })).sort((a, b) => a.a - b.a);
+  let left = all.reduce((t, l) => t + l.weight, 0) / 2;
+  return { page: all.find((l) => (left -= l.weight) <= 0)?.a ?? ref, near, lines: lines.map((l) => l.b) };
+}
+
+/** Other receipts often lie next to the one being scanned. Keeps only the main one. */
+async function onlyMain(m, img, boxes) {
+  const { page, near } = direction(boxes, img), c = Math.cos(page), s = Math.sin(page);
+  // A full line lying at another angle is printed on another piece of paper.
+  const kept = boxes.filter((b) => b.w < 3 * b.h || Math.abs(near(b.a) - page) < (b.w < 5 * b.h ? 0.24 : 0.2));
+  const h = median(kept.map((b) => b.h));
+  const spans = kept.map((b) => ({ b, u: b.cx * c + b.cy * s, v: -b.cx * s + b.cy * c, w: b.w > 3 * b.h ? b.w : boxAt(b.edge, page).w })).sort((a, b) => a.u - a.w / 2 - (b.u - b.w / 2));
+  // Two receipts have an empty strip between them from top to bottom. Inside one receipt, some line always crosses it.
+  const groups = [];
+  let end = -1e9;
+  for (const x of spans) {
+    if (x.u - x.w / 2 - end > 2 * h) groups.push([]);
+    groups[groups.length - 1].push(x);
+    end = Math.max(end, x.u + x.w / 2);
+  }
+  if (groups.length < 2) return kept;
+  const order = [...groups];
+  const size = (g) => g.reduce((t, x) => t + x.w / (0.3 + Math.hypot(x.b.cx / img.width - 0.5, x.b.cy / img.height - 0.5)), 0);
+  groups.sort((a, b) => size(b) - size(a));
+  const main = groups[0], top = Math.min(...main.map((x) => x.v)) - 2 * h, bottom = Math.max(...main.map((x) => x.v)) + 2 * h;
+  const out = [...main];
+  for (const g of groups.slice(1)) {
+    // A strip of bare prices or numbers right after the main text is this receipt's own right-hand column.
+    const place = order.indexOf(g) - order.indexOf(main);
+    if (Math.abs(place) !== 1) continue;
+    const beside = g.filter((x) => x.v > top && x.v < bottom), few = beside.filter((_, i) => i % Math.ceil(beside.length / 6) === 0);
+    let numbers = 0;
+    for (const { b } of few) {
+      const a = b.w > 3 * b.h ? b : boxAt(b.edge, page);
+      const up = await read(m, img, a, false), down = await read(m, img, a, true), upright = up.conf >= down.conf;
+      if (upright === place > 0 && /^[-$\s]*\d[\d\s.,]*[-\sA-Z]{0,3}$/.test((upright ? up : down).text)) numbers++;
+    }
+    if (few.length && numbers >= few.length * 0.6) out.push(...beside);
+  }
+  return out.map((x) => x.b);
+}
+
 async function readImage(m, img, mayTurn) {
   let boxes = await detect(m, img, { x: 0, y: 0, w: img.width, h: img.height });
   if (!boxes.length) return [];
+  // The detector is weaker on sideways text and can miss short prices, so turn the photo and look again.
+  if (mayTurn && Math.abs(Math.sin(direction(boxes, img).page)) > 0.71) {
+    const [turned, g] = canvas(img.height, img.width);
+    g.translate(0, img.width); g.rotate(-Math.PI / 2); g.drawImage(img, 0, 0);
+    return readImage(m, turned, false);
+  }
+  boxes = await onlyMain(m, img, boxes);
   // A small or long receipt fills little of the photo: zoom in on the text and look again.
   let x0 = 1e9, y0 = 1e9, x1 = 0, y1 = 0;
   for (const b of boxes) {
@@ -150,22 +205,12 @@ async function readImage(m, img, mayTurn) {
   const pad = 0.04 * Math.max(x1 - x0, y1 - y0);
   x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(img.width, x1 + pad); y1 = Math.min(img.height, y1 + pad);
   if (Math.min(x1 - x0, y1 - y0) < 0.75 * Math.min(img.width, img.height)) {
-    const closer = await detect(m, img, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-    if (closer.length >= boxes.length) boxes = closer;
+    const found = await detect(m, img, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    const closer = found.length ? await onlyMain(m, img, found) : [];
+    if (closer.length >= boxes.length * 0.8) boxes = closer;
   }
 
-  // Page direction comes from the long lines; short blobs have no reliable angle of their own.
-  const long = boxes.filter((b) => b.w > 3 * b.h).sort((a, b) => b.w - a.w);
-  const lines = long.length ? long : boxes;
-  const ref = lines[0].a;
-  const near = (a) => { while (a - ref > Math.PI / 2) a -= Math.PI; while (a - ref < -Math.PI / 2) a += Math.PI; return a; };
-  let page = median(lines.map((b) => near(b.a)));
-  // The detector is weaker on sideways text and can miss short prices, so turn the photo and look again.
-  if (mayTurn && Math.abs(Math.sin(page)) > 0.71) {
-    const [turned, g] = canvas(img.height, img.width);
-    g.translate(0, img.width); g.rotate(-Math.PI / 2); g.drawImage(img, 0, 0);
-    return readImage(m, turned, false);
-  }
+  let { page, near, lines } = direction(boxes, img);
   for (const b of boxes) {
     const a = near(b.a);
     if (b.w > 3 * b.h && Math.abs(a - page) < 0.35) { b.a = a; continue; }
@@ -175,12 +220,28 @@ async function readImage(m, img, mayTurn) {
   let up = 0, down = 0;
   for (const b of lines.slice(0, 6)) { up += (await read(m, img, b, false)).conf; down += (await read(m, img, b, true)).conf; }
   const flip = down > up;
-  if (flip) page += Math.PI;
 
-  const c = Math.cos(page), s = Math.sin(page), out = [];
+  // Curled paper tilts each part of the page differently. Level every line by the tilt of the full lines around it.
+  const c = Math.cos(page), s = Math.sin(page), at = (b) => [b.cx * c + b.cy * s, -b.cx * s + b.cy * c];
+  const guides = boxes.filter((b) => b.w > 6 * b.h).map((b) => ({ v: at(b)[1], tilt: b.a - page, w: b.w })), reach = 4 * median(boxes.map((b) => b.h));
+  const middle = median(boxes.map((b) => at(b)[0]));
+  const tilt = (v) => {
+    let sum = 0, all = 1e-9;
+    for (const g of guides) { const k = g.w * Math.exp(-(((g.v - v) / reach) ** 2) / 2); sum += k * g.tilt; all += k; }
+    return sum / all;
+  };
+  const out = [], turn = flip ? -1 : 1;
   for (const b of boxes) {
-    const { text, conf } = await read(m, img, b, flip);
-    if (text && conf > 0.5) out.push({ text, conf, x: b.cx * c + b.cy * s - b.w / 2, y: -b.cx * s + b.cy * c, w: b.w, h: b.h });
+    let { text, conf } = await read(m, img, b, flip);
+    const [u, v] = at(b);
+    // A long row of stars can swallow the first card digit: read just the end of the line again.
+    const card = /[*xX]{4,}\s?(\d{3})$/.exec(text);
+    if (card) {
+      const w = b.w * Math.min(1, 7 / text.length), side = (turn * (b.w - w)) / 2;
+      const end = /(\d{4})$/.exec((await read(m, img, { ...b, w, cx: b.cx + side * Math.cos(b.a), cy: b.cy + side * Math.sin(b.a) }, flip)).text);
+      if (end?.[1].endsWith(card[1])) text = text.slice(0, -3) + end[1];
+    }
+    if (text && conf > 0.5) out.push({ text, conf, x: turn * u - b.w / 2, y: turn * (v - Math.tan(tilt(v)) * (u - middle)), w: b.w, h: b.h });
   }
   return out;
 }
