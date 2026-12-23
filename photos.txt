@@ -1,0 +1,99 @@
+
+/**
+ * ReceiptRow photos. Keeps each receipt's photos in a private Drive folder and links them from the receipt's row.
+ * Works in the same file as the main script or in a second file of the same project.
+ */
+var PHOTO_FOLDER = 'Receipt photos', PHOTO_TITLE = 'Photo';
+var photosOn = photosOn || addPhotos_(save_, recent_);
+
+/** Wraps saving and reading, so the main script stays as it is. */
+function addPhotos_(saveRow, readRecent) {
+  save_ = function (row, force) {
+    const photos = (Array.isArray(row.photos) ? row.photos : []).slice(0, 10);
+    const tabsBefore = yearTabs_().length;
+    const out = row.photosOnly ? {} : saveRow(row, force);
+    if (out.duplicate || !photos.length) return out;
+    // The row is already safe in the sheet, so a photo problem is reported and never blocks it.
+    try {
+      if (yearTabs_().length > tabsBefore) clearPhotoLinks_(row);
+      linkPhotos_(row, photos);
+      out.photos = photos.length;
+    } catch (err) {
+      console.error(err);
+      out.photoError = err.message;
+    }
+    return out;
+  };
+  recent_ = function () {
+    const out = readRecent(), id = prop_('PHOTO_FOLDER_ID');
+    out.photos = true;
+    if (id) out.photoFolderUrl = 'https://drive.google.com/drive/folders/' + id;
+    return out;
+  };
+  return true;
+}
+
+function photoTab_(row) {
+  const tabs = yearTabs_(), year = Number(row.date.slice(0, 4));
+  return (tabs.filter(function (t) { return t.year === year; })[0] || tabs[0]).sheet;
+}
+
+/** The column titled Photo, or the first untitled column after the five receipt columns. */
+function photoColumn_(sheet) {
+  const titles = sheet.getRange(1, 6, 1, 15).getValues()[0].map(function (t) { return String(t).trim(); });
+  let at = titles.indexOf(PHOTO_TITLE);
+  if (at < 0) {
+    at = titles.indexOf('');
+    if (at < 0) throw new Error('No free column for photos.');
+    sheet.getRange(1, 6 + at, 1, 1).setValues([[PHOTO_TITLE]]).setFontWeight('bold');
+  }
+  return 6 + at;
+}
+
+/** A new year's tab starts as a copy of the last one, links included. */
+function clearPhotoLinks_(row) {
+  const sheet = photoTab_(row);
+  if (sheet.getMaxRows() > 1) sheet.getRange(2, photoColumn_(sheet), sheet.getMaxRows() - 1, 1).clearContent();
+}
+
+function linkPhotos_(row, photos) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sheet = photoTab_(row), column = photoColumn_(sheet);
+    // Newest match first, and never replace a photo that is already there.
+    const line = readRows_(sheet, book_().getSpreadsheetTimeZone()).reverse().filter(function (r) {
+      return r.date === row.date && r.amount === row.amount && norm_(r.vendor) === norm_(row.vendor) &&
+        sheet.getRange(r.line, column, 1, 1).getValues()[0][0] === '';
+    }).map(function (r) { return r.line; })[0];
+    if (!line) throw new Error('That receipt already has its photo.');
+    const folder = photoFolder_();
+    const name = [row.date, String(row.vendor).replace(/[\\/:*?"<>|]/g, ' ').trim(), row.amount.toFixed(2)].join(' ');
+    const urls = photos.map(function (data, i) {
+      const file = name + (photos.length > 1 ? ' page ' + (i + 1) : '') + '.jpg';
+      return folder.createFile(Utilities.newBlob(Utilities.base64Decode(data), 'image/jpeg', file)).getUrl();
+    });
+    const words = urls.map(function (_, i) { return urls.length > 1 ? 'Photo ' + (i + 1) : 'Photo'; });
+    const text = SpreadsheetApp.newRichTextValue().setText(words.join('  '));
+    let from = 0;
+    words.forEach(function (w, i) { text.setLinkUrl(from, from + w.length, urls[i]); from += w.length + 2; });
+    sheet.getRange(line, column, 1, 1).setRichTextValue(text.build());
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Private to this Google account. A new folder is made if the old one was put in the trash. */
+function photoFolder_() {
+  const id = prop_('PHOTO_FOLDER_ID');
+  if (id) {
+    try {
+      const old = DriveApp.getFolderById(id);
+      if (!old.isTrashed()) return old;
+    } catch (err) { console.warn(err); }
+  }
+  const made = DriveApp.createFolder(PHOTO_FOLDER);
+  PropertiesService.getScriptProperties().setProperty('PHOTO_FOLDER_ID', made.getId());
+  return made;
+}
